@@ -56,3 +56,51 @@ report to `dist/soak-report.json` only after the soak completes. Successful
 load checks produce `dist/load-10-report.json` and `dist/load-25-report.json`.
 A stopped or
 interrupted suite is recorded as incomplete rather than a successful result.
+
+## Isolated palette allocation check (JDK 21, Python 3.10+)
+
+This is a **single-method allocation comparison**. It does not start a server,
+read or modify a world, time a tick, or estimate total memory or player capacity.
+Use a clean directory for Paper; do not point this at a running installation.
+
+1. Download the official [Paper 1.21.11 build 132](https://fill.papermc.io/v3/projects/paper/versions/1.21.11/builds/132)
+   server JAR as `run/paper/paper-1.21.11-132.jar`. Verify its SHA-256 against
+   the build metadata before running it. This is upstream `c5eb0790f199`.
+2. Apply patches and compile the candidate, then extract the pinned Paper classes
+   and libraries in patch-only mode. Paperclip may download the Mojang JAR.
+   Run from the repository root (POSIX shell):
+   ```sh
+   ./gradlew applyAllPatches
+   ./gradlew :yunqimc-server:yunqiTest --tests dev.yunqimc.server.chunk.PalettePackingTest
+   (cd run/paper && java -Dpaperclip.patchonly=true -jar paper-1.21.11-132.jar)
+   python3 bench/palette/compare.py --paper run/paper \
+     --classes yunqimc-server/build/classes/java/main \
+     --out build/palette-comparison --pairs 5
+   ```
+   Use a new output directory for each run. The script verifies both pinned
+   JARs and all libraries from the Paperclip manifest. It loads only the candidate
+   `PalettedContainer.class` ahead of the same Paper runtime, not a second server.
+   Each JVM reports the actual class digest; identical classes, missing observations
+   and mismatching output digests fail the comparison.
+
+The fixtures use synthetic IDs in descending cyclic order: 4,096 block positions
+with a 32,768-entry registry, or 64 biome positions with a 128-entry registry.
+They include zero-bit storage, ordinary local palettes, the first global sizes
+and entirely distinct sections. A section's stored bit width, ordered palette
+IDs, presence of storage and every packed word are hashed outside the timed loop.
+These are **not** hashes of complete region files. The verifier checks every run
+against [golden.csv](../bench/palette/golden.csv), captured independently from
+the official Mojang 1.21.11 server classes (bundler SHA-256
+`f83b8e093865806f931c7e34aae41b177d4c076335263dd124c75d6d65dd1726`).
+The digest input is big-endian: stored width and palette length as two int32s,
+each ordered registry ID as int32, a one-byte storage-present flag, then the
+stored int64s. These fixtures are version-specific; recheck the vanilla output
+instead of copying candidate output when upgrading.
+
+The primary metric is current-thread bytes allocated per `pack()` call via the
+HotSpot management bean, not retained heap. Each fresh JVM warms all shapes,
+then executes 800 warm-up and 1,600 measured calls per shape. Order alternates
+by pair. Raw CSV and class hashes are kept alongside `summary.json`; compare
+medians per shape, not a weighted server-wide estimate. Raw wall time includes
+VM and host noise and is diagnostic only. Use the full paired suite above for
+any server-level conclusion.
