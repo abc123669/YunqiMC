@@ -3,12 +3,20 @@ package dev.yunqimc.server.chunk;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.LongStream;
+import net.minecraft.core.IdMap;
 import net.minecraft.core.IdMapper;
+import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerRO.PackedData;
 import net.minecraft.world.level.chunk.Strategy;
@@ -67,6 +75,93 @@ class PalettePackingTest {
         }
     }
 
+    @Test void nestedAndFailedPacksCannotCorruptLaterPacks() {
+        final class CallbackRegistry implements IdMap<Value> {
+            private Runnable onLookup;
+
+            @Override public int getId(Value value) { return IDS.getId(value); }
+            @Override public int size() { return IDS.size(); }
+            @Override public Iterator<Value> iterator() { return IDS.iterator(); }
+            @Override public Value byId(int id) {
+                if (this.onLookup != null) {
+                    final Runnable action = this.onLookup;
+                    this.onLookup = null;
+                    action.run();
+                }
+                return IDS.byId(id);
+            }
+        }
+
+        final CallbackRegistry registry = new CallbackRegistry();
+        final Strategy<Value> strategy = Strategy.createForBlockStates(registry);
+        final PalettedContainer<Value> outer = filled(strategy, 301);
+        final PalettedContainer<Value> nested = filled(BLOCKS, 11);
+        assertEncoding(outer, strategy, null);
+        registry.onLookup = () -> nested.pack(BLOCKS);
+        assertEncoding(outer, strategy, null);
+        assertNull(registry.onLookup);
+        registry.onLookup = () -> { throw new IllegalStateException("interrupted lookup"); };
+        assertThrows(IllegalStateException.class, () -> outer.pack(strategy));
+        assertEncoding(outer, strategy, null);
+    }
+
+    @Test void customStorageCannotRetainAnotherSectionsIndices() {
+        final PalettedContainer<Value> first = filled(BLOCKS, 11);
+        final var data = first.data;
+        final class CapturingStorage extends SimpleBitStorage {
+            private int[] captured;
+            CapturingStorage() {
+                super(data.storage().getBits(), data.storage().getSize(), data.storage().getRaw().clone());
+            }
+            @Override public void unpack(int[] output) {
+                super.unpack(output);
+                this.captured = output;
+            }
+        }
+        final CapturingStorage storage = new CapturingStorage();
+        first.data = new PalettedContainer.Data<>(data.configuration(), storage, data.palette());
+        first.pack(BLOCKS);
+        final int[] before = storage.captured.clone();
+        filled(BLOCKS, 257).pack(BLOCKS);
+        assertArrayEquals(before, storage.captured);
+    }
+
+    @Test void parallelPacksKeepPreviouslyReturnedStreamsStable() throws Exception {
+        final int workers = 8;
+        final CountDownLatch ready = new CountDownLatch(workers);
+        final CountDownLatch start = new CountDownLatch(1);
+        try (var executor = Executors.newFixedThreadPool(workers)) {
+            final List<Future<?>> tasks = new ArrayList<>();
+            for (int i = 0; i < workers; ++i) {
+                final PalettedContainer<Value> section = filled(BLOCKS, (i % 2 == 0 ? 5 : 257) + i);
+                final long[] expected = section.pack(BLOCKS).storage().orElseThrow().toArray();
+                tasks.add(executor.submit(() -> {
+                    ready.countDown();
+                    assertTrue(start.await(20, TimeUnit.SECONDS));
+                    final PalettedContainer<Value> other = filled(BLOCKS, 31);
+                    for (int j = 0; j < 32; ++j) {
+                        final var result = section.pack(BLOCKS);
+                        other.pack(BLOCKS);
+                        assertArrayEquals(expected, result.storage().orElseThrow().toArray());
+                    }
+                    return null;
+                }));
+            }
+            try {
+                assertTrue(ready.await(20, TimeUnit.SECONDS));
+            } finally {
+                start.countDown();
+            }
+            for (final var task : tasks) task.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    private static PalettedContainer<Value> filled(final Strategy<Value> strategy, final int count) {
+        final PalettedContainer<Value> section = new PalettedContainer<>(IDS.byId(0), strategy, null);
+        for (int i = 0; i < strategy.entryCount(); ++i) set(section, strategy, i, IDS.byId(32767 - i % count));
+        return section;
+    }
+
     private static void checkWidths(final Strategy<Value> strategy, final int... counts) {
         final Random random = new Random(0x5a17);
         for (final int count : counts) {
@@ -81,7 +176,7 @@ class PalettePackingTest {
     }
 
     private static void set(final PalettedContainer<Value> section, final Strategy<Value> strategy, final int index, final Value value) {
-        final int side = strategy == BLOCKS ? 16 : 4;
+        final int side = strategy.entryCount() == 4096 ? 16 : 4;
         section.set(index % side, index / (side * side), index / side % side, value);
     }
 
@@ -95,7 +190,7 @@ class PalettePackingTest {
             assertSame(value, packed.paletteEntries().get(indices[i]));
         }
         assertEquals(ids.size(), packed.paletteEntries().size());
-        final int bits = ids.size() == 1 ? 0 : Math.max(strategy == BLOCKS ? 4 : 1,
+        final int bits = ids.size() == 1 ? 0 : Math.max(strategy.entryCount() == 4096 ? 4 : 1,
             Integer.SIZE - Integer.numberOfLeadingZeros(ids.size() - 1));
         assertEquals(bits, packed.bitsPerEntry());
         if (bits == 0) {

@@ -38,3 +38,23 @@ Pumpkin is a plausible project to study, not a confirmed identification.
 New YunqiMC code and patches are GPL-3.0-only. Paper and upstream copyrights
 and licenses continue to apply to their contributions. The template and Paper
 project have independent authors and are not represented as YunqiMC authors.
+
+## Section palette packing
+
+Only the transient storage used by `PalettedContainer.pack` changes. A standard
+zero-bit, single-value section gets a detached mutable palette and no packed
+words. Temporary maps cannot need more distinct IDs than the number of positions;
+the output width is still selected by the Minecraft strategy after re-encoding.
+
+A standard 4,096-position `SimpleBitStorage` can borrow an index array and a
+256-entry local-ID map. Four slots retain at most 68 KiB of integer payload in
+total, independent of world, player or thread count. This bounds retained scratch
+space, not concurrent allocations. A borrower atomically removes its pair; on
+a collision or nested call it allocates rather than waiting. The arrays only
+return after the packed words have their own backing storage. Exceptions discard
+the pair. Custom storage and other sizes allocate normally; local-ID caching
+is restricted to standard compact palettes and never skips registry callbacks.
+
+Use the [isolated allocation probe](benchmark.md#isolated-palette-allocation-check-jdk-21-python-310)
+for repeatable comparisons. The network encoder, world format and gameplay rules
+are untouched by this patch.
