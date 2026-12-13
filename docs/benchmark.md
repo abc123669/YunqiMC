@@ -217,3 +217,54 @@ packet bytes and SHA-256 over the eight packet bodies in fixture order. Each rea
 reconstructs the expected data locally; an absent or altered region or packet fails.
 Region file timestamps are not deterministic. These checks do not establish whole-world
 compatibility or any throughput, memory or tick-rate improvement.
+
+### Check a complete Paperclip build, not a class overlay
+
+Use JDK 21 and Python 3.10+. Only run trusted local builds. This checks the full
+extracted server, API and listed libraries for each JVM, without reusing Paper's
+libraries on the YunqiMC side. It is not a signature or a substitute for trusted
+provenance. The JAR embeds an abbreviated Git revision, so only that prefix can
+be matched to the supplied full commit. Build from a clean checkout.
+
+Prepare Paper #132 as in the allocation check above. For a local candidate, run
+`./gradlew applyAllPatches`, then `./gradlew createMojmapPaperclipJar`. From the
+repository root, with a new, isolated candidate directory:
+
+```sh
+set -eu
+clip=yunqimc-server/build/libs/yunqimc-paperclip-1.21.11-R0.1-SNAPSHOT-mojmap.jar
+digest=$(sha256sum "$clip" | cut -d ' ' -f 1)
+commit=$(git rev-parse HEAD)
+mkdir run/candidate
+cp "$clip" run/candidate/yunqimc.jar
+if [ -f run/paper/cache/mojang_1.21.11.jar ]; then
+  mkdir run/candidate/cache
+  cp run/paper/cache/mojang_1.21.11.jar run/candidate/cache/
+fi
+(cd run/candidate && java -Dpaperclip.patchonly=true -jar yunqimc.jar -v)
+python3 bench/chunk/verify_build.py \
+  --paper run/paper/paper-1.21.11-132.jar --yunqi run/candidate/yunqimc.jar \
+  --sha256 "$digest" --commit "$commit" --out build/chunk-verification
+```
+
+Patch-only preparation may download Mojang's original JAR. The verifier itself
+uses no download step. For an existing staged artifact, use its previously
+recorded SHA-256 and original build commit, not the current checkout's HEAD.
+The script checks the version patch, output and all dependency hashes, then
+uses the print-version-only `-v` branch and checks the loaded server/API class
+sources, brand, Paper compatibility, YunqiMC API implementation and palette class
+hash. It refuses identical Paper/candidate palette classes. It writes a fresh
+`summary.json` only after the two writers and four reader combinations pass.
+Do not publish the working directories: they contain local classpaths and
+generated fixtures.
+
+The fixed packet reference for this 1.21.11 fixture is 533,506 bytes, SHA-256
+`1f4ccfecd46ce7d6c0fd15fb0dad02392ef0a3eb47cb545f376c29950aeee45f`.
+This is the same chunk/biome sequence produced by the official Mojang server
+classes in an offline run, not a hash of a compressed region. Recheck the
+reference independently before changing the fixture or version. The package
+gate's isolated metadata and rejection tests use only Python:
+
+```sh
+python3 -m unittest discover -s bench/chunk -p 'test_*.py' -v
+```
