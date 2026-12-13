@@ -1,0 +1,24 @@
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -342,7 +_,20 @@
+         try {
+             BitStorage bitStorage = this.data.storage;
+             Palette<T> palette = this.data.palette;
+-            HashMapPalette<T> hashMapPalette = new HashMapPalette<>(bitStorage.getBits());
++            // YunqiMC start - avoid full-section scratch space for a single stored value.
++            final int size = bitStorage.getSize();
++            if (size > 0 && bitStorage.getClass() == ZeroBitStorage.class && palette.getClass() == SingleValuePalette.class
++                && strategy.getConfigurationForPaletteSize(1).bitsInStorage() == 0) {
++                // Keep the detached, mutable list returned by HashMapPalette.getEntries().
++                final List<T> entries = new java.util.ArrayList<>(1);
++                entries.add(palette.valueFor(0));
++                return new PalettedContainerRO.PackedData<>(entries, Optional.empty(), 0);
++            }
++            // A global registry may have far more IDs than the section has positions.
++            // Only bound the temporary map, never the live palette or the saved bit width.
++            final int scratchBits = Math.min(bitStorage.getBits(), Integer.SIZE - Integer.numberOfLeadingZeros(size - 1));
++            HashMapPalette<T> hashMapPalette = new HashMapPalette<>(scratchBits);
++            // YunqiMC end
+             int entryCount = strategy.entryCount();
+             int[] ints = reencodeContents(bitStorage, palette, hashMapPalette);
+             Configuration configurationForPaletteSize = strategy.getConfigurationForPaletteSize(hashMapPalette.getSize());
