@@ -135,3 +135,34 @@ Order alternates by pair. Raw CSV and class hashes are kept alongside
 `summary.json`; compare medians per shape, not a weighted server-wide estimate.
 Raw wall time includes VM and host noise and is diagnostic only. Use the full
 paired suite above for any server-level conclusion.
+
+### Fresh-section edits against the actual block registry
+
+To compare construction and edits rather than serialization, use the same
+verified Paper and candidate directories and a separate, new output path:
+
+```sh
+python3 bench/palette/compare.py --edits --paper run/paper \
+  --classes yunqimc-server/build/classes/java/main \
+  --out build/section-edit-comparison --pairs 5
+```
+
+This initializes 1.21.11's built-in registries in a fresh JVM for each arm.
+It uses real `BlockState` objects but synthetic 4,096-position sections, not
+an active world, a network connection or a server tick loop. The probe checks
+the registry size, storage width, replaced values and final contents. Each
+observation includes constructing a new section and using `getAndSet` at a
+rotating offset. It is **not** the cost of editing an existing loaded chunk.
+
+- `same` sets air to air (no resize); `first` changes one air position to
+  stone; `preset` replaces stone with redstone wire with two preset values.
+- `partial` and `full` change 64 or 4,096 air positions to stone.
+- `mixed` changes 257 positions to distinct registry states. The same edits
+  are repeated in `mixed_after_pack` after one untimed `pack` on that thread.
+
+The main edit metric is current-thread CPU nanoseconds per **whole section
+operation**. Wall time and bytes allocated per operation are retained to help
+interpret variation. Initialization and validation are outside the timed loops.
+Compare the raw pairs as well as medians, including the no-resize control:
+JIT and host variation can dominate short operations. Do not extrapolate
+these results to TPS, player counts, server RSS or redstone timing.

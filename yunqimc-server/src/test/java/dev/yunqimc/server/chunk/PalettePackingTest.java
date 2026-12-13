@@ -4,6 +4,8 @@ package dev.yunqimc.server.chunk;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.mojang.serialization.Codec;
+import io.netty.buffer.ByteBufUtil;
+import io.netty.buffer.Unpooled;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -26,10 +28,12 @@ import net.minecraft.core.IdMapper;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.NbtOps;
+import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.world.level.chunk.MissingPaletteEntryException;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerRO.PackedData;
+import net.minecraft.world.level.chunk.SingleValuePalette;
 import net.minecraft.world.level.chunk.Strategy;
 import org.junit.jupiter.api.Test;
 
@@ -65,6 +69,118 @@ class PalettePackingTest {
             for (int i = 0; i < strategy.entryCount(); ++i) set(section, strategy, i, IDS.byId(12));
             assertTrue(section.bitsPerEntry() > 0);
             assertEncoding(section, strategy, presets);
+        }
+    }
+
+    @Test void firstEditOfUniformSectionsPreservesAllOtherPositionsAndPresets() {
+        for (final var strategy : List.of(BLOCKS, BIOMES)) {
+            final int side = strategy == BLOCKS ? 16 : 4;
+            final int size = strategy.entryCount();
+            for (final int index : new int[] {0, size / 2, size - 1}) {
+                final Value initial = IDS.byId(30000);
+                final Value next = IDS.byId(30032); // Equal, but a different registry identity.
+                final Value[] presets = strategy == BLOCKS && index == 0
+                    ? new Value[] {IDS.byId(1), IDS.byId(2)} : null;
+                final var section = new PalettedContainer<>(initial, strategy, presets);
+                final int x = index % side;
+                final int y = index / (side * side);
+                final int z = index / side % side;
+                assertSame(initial, section.getAndSet(x, y, z, initial));
+                assertEquals(0, section.bitsPerEntry());
+                assertSame(initial, section.getAndSet(x, y, z, next));
+                assertEquals(strategy == BIOMES ? 1 : presets == null ? 4 : 5, section.bitsPerEntry());
+                final var palette = section.data.palette();
+                assertSame(initial, palette.valueFor(0));
+                if (presets != null) {
+                    assertSame(presets[0], palette.valueFor(1));
+                    assertSame(presets[1], palette.valueFor(2));
+                }
+                for (int i = 0; i < size; ++i) assertSame(i == index ? next : initial, section.get(i));
+                assertEncoding(section, strategy, presets);
+                final var copy = section.copy();
+                assertSame(next, section.getAndSetUnchecked(x, y, z, initial));
+                assertSame(next, copy.get(index));
+                assertEncoding(section, strategy, presets);
+            }
+        }
+    }
+
+    @Test void localResizeCompactsStaleEntriesInFirstUseOrder() {
+        for (int bits = 4; bits <= 7; ++bits) {
+            final int capacity = 1 << bits;
+            final var section = new PalettedContainer<>(IDS.byId(0), BLOCKS, null);
+            for (int i = 1; i < capacity; ++i) set(section, BLOCKS, i, IDS.byId(i));
+            final int used = capacity - 4;
+            for (int i = 0; i < BLOCKS.entryCount(); ++i) set(section, BLOCKS, i, IDS.byId(used - i % used));
+            assertEquals(capacity, section.data.palette().getSize());
+            section.pack(BLOCKS); // The resize can reuse an idle scratch slot on this thread.
+            final int last = BLOCKS.entryCount() - 1;
+            set(section, BLOCKS, last, IDS.byId(31000));
+            assertEquals(bits + 1, section.bitsPerEntry());
+            final var palette = section.data.palette();
+            assertEquals(used + 1, palette.getSize());
+            for (int i = 0; i < used; ++i) assertSame(IDS.byId(used - i), palette.valueFor(i));
+            assertSame(IDS.byId(31000), palette.valueFor(used));
+            for (int i = 0; i < last; ++i) assertSame(IDS.byId(used - i % used), section.get(i));
+            assertSame(IDS.byId(31000), section.get(last));
+            assertEncoding(section, BLOCKS, null);
+        }
+    }
+
+    @Test void resizeNeverSkipsCustomPaletteOrGlobalRegistryCallbacks() {
+        final class ObservedPalette extends SingleValuePalette<Value> {
+            int reads;
+            ObservedPalette() { super(List.of(IDS.byId(0))); }
+            @Override public Value valueFor(int index) {
+                ++this.reads;
+                return super.valueFor(index);
+            }
+        }
+        final var observed = new ObservedPalette();
+        final var local = new PalettedContainer<>(IDS.byId(0), BLOCKS, null);
+        local.data = new PalettedContainer.Data<>(local.data.configuration(), local.data.storage(), observed);
+        assertEquals(1, local.onResize(4, IDS.byId(1)));
+        assertEquals(BLOCKS.entryCount(), observed.reads);
+        assertEncoding(local, BLOCKS, null);
+
+        final class Registry implements IdMap<Value> {
+            int writes;
+            @Override public int getId(Value value) { ++this.writes; return IDS.getId(value); }
+            @Override public int size() { return IDS.size(); }
+            @Override public Iterator<Value> iterator() { return IDS.iterator(); }
+            @Override public Value byId(int index) { return IDS.byId(index); }
+        }
+        final var registry = new Registry();
+        final var strategy = Strategy.createForBlockStates(registry);
+        final var global = new PalettedContainer<>(IDS.byId(32), strategy, null);
+        assertEquals(2, global.onResize(9, IDS.byId(2)));
+        assertEquals(BLOCKS.entryCount() + 1, registry.writes);
+        for (int i = 0; i < BLOCKS.entryCount(); ++i) assertSame(IDS.byId(32), global.get(i));
+    }
+
+    @Test void livePalettesRemainReadableAndKeepBufferLengthsAcrossResizes() {
+        for (final var strategy : List.of(BLOCKS, BIOMES)) {
+            final int[] counts = strategy == BLOCKS ? new int[] {2, 16, 17, 33, 129, 257} : new int[] {2, 4, 8, 9};
+            for (final int count : counts) {
+                final Value[] presets = strategy == BLOCKS && count == 2 ? new Value[] {IDS.byId(5), IDS.byId(6)} : null;
+                final var section = new PalettedContainer<>(IDS.byId(0), strategy, presets);
+                for (int i = 1; i < count; ++i) set(section, strategy, i, IDS.byId(i));
+                final var buffer = new FriendlyByteBuf(Unpooled.buffer());
+                try {
+                    section.write(buffer, null, 0);
+                    assertEquals(section.getSerializedSize(), buffer.readableBytes());
+                    final byte[] expected = ByteBufUtil.getBytes(buffer);
+                    final var decoded = new PalettedContainer<>(IDS.byId(0), strategy, presets);
+                    decoded.read(buffer);
+                    assertEquals(0, buffer.readableBytes());
+                    for (int i = 0; i < strategy.entryCount(); ++i) assertSame(section.get(i), decoded.get(i));
+                    buffer.clear();
+                    decoded.write(buffer, null, 0);
+                    assertArrayEquals(expected, ByteBufUtil.getBytes(buffer));
+                } finally {
+                    buffer.release();
+                }
+            }
         }
     }
 

@@ -63,6 +63,16 @@ return after the target words have been copied. Exceptions discard
 the pair. Custom storage and other sizes allocate normally; local-ID caching
 is restricted to standard compact palettes and never skips registry callbacks.
 
+The first different value in a uniform section forces a resize. A freshly
+allocated local palette assigns the previous value ID zero. Its new storage is
+already zeroed, so copying that same ID into every position is unnecessary.
+For later local resizes, a 4,096-position section can borrow an idle pack/unpack
+buffer to remap values in first-encounter order, including after stale entries
+are removed. A cold or busy slot uses Paper's original copy without allocating
+another buffer. Global palette changes, non-standard implementations and
+reused targets also keep the original copy. Preset insertion, synchronization
+and publication of the new storage remain in their original order.
+
 Use the [isolated allocation probe](benchmark.md#isolated-palette-allocation-check-jdk-21-python-310)
 for repeatable comparisons. The network encoder, world format and gameplay rules
 are untouched by this patch.

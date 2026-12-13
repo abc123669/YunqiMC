@@ -1,5 +1,10 @@
 --- a/net/minecraft/world/level/chunk/PalettedContainer.java
 +++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -180,3 +_,3 @@
+         PalettedContainer.Data<T> data1 = this.createOrReuseData(data, bits);
+-        data1.copyFrom(data.palette, data.storage);
++        yunqiCopyForResize(data, data1);
+         this.data = data1;
 @@ -320,8 +_,12 @@
                      } else {
 -                        Palette<T> palette1 = new HashMapPalette<>(i, list);
@@ -49,7 +54,7 @@
          } finally {
              this.release();
          }
-@@ -366,5 +_,42 @@
+@@ -366,5 +_,72 @@
 +    // YunqiMC - Four detached slots retain at most 68 KiB of index data. A concurrent or
 +    // nested borrower allocates instead of waiting; failed operations discard their scratch.
 +    private static final java.util.concurrent.atomic.AtomicReferenceArray<int[][]> YUNQI_RECODE_SCRATCH =
@@ -69,6 +74,36 @@
 +
 +    private static void yunqiReturnScratch(int slot, int[][] scratch) {
 +        if (slot >= 0) YUNQI_RECODE_SCRATCH.compareAndSet(slot, null, scratch);
++    }
++
++    private static <T> void yunqiCopyForResize(PalettedContainer.Data<T> source, PalettedContainer.Data<T> target) {
++        // Only bypass the generic copy into a newly created, zeroed local section.
++        if (source != target && target.storage.getClass() == SimpleBitStorage.class
++            && (target.palette.getClass() == LinearPalette.class || target.palette.getClass() == HashMapPalette.class)
++            && target.palette.getSize() == 0) {
++            final int size = target.storage.getSize();
++            if (source.storage.getClass() == ZeroBitStorage.class && source.palette.getClass() == SingleValuePalette.class
++                && size > 0 && source.storage.getSize() == size) {
++                // The uniform section's old value becomes ID 0, already stored at every position.
++                target.palette.idFor(source.palette.valueFor(0), PaletteResize.noResizeExpected());
++                return;
++            }
++            final int slot = yunqiScratchSlot(source.storage, size);
++            if (slot >= 0 && source.storage.getBits() <= 8
++                && (source.palette.getClass() == LinearPalette.class || source.palette.getClass() == HashMapPalette.class)) {
++                // Only borrow idle pack/unpack buffers. A cold or busy slot must not allocate for a resize.
++                final int[][] scratch = YUNQI_RECODE_SCRATCH.getAndSet(slot, null);
++                if (scratch != null) {
++                    final int[] indices = reencodeContents(source.storage, source.palette, target.palette, scratch);
++                    for (int i = 0; i < size; ++i) {
++                        if (indices[i] != 0) target.storage.set(i, indices[i]);
++                    }
++                    yunqiReturnScratch(slot, scratch);
++                    return;
++                }
++            }
++        }
++        target.copyFrom(source.palette, source.storage);
 +    }
 +
 +    // Never do reverse lookups here. LinearPalette.create takes a positional snapshot and
