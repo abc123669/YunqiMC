@@ -103,32 +103,148 @@ def stop_process(proc, graceful=None):
         proc.wait(timeout=10)
 
 def analyze(path, seconds):
-    lines = path.read_text(encoding='utf8').splitlines()
-    if not lines or lines[0] != 'tick,monotonic_ns,duration_ms':
-        raise ValueError('Invalid tick CSV')
-    footer = next((line for line in lines if line.startswith('# dropped=')), None)
-    if footer != '# dropped=0':
-        raise ValueError('Tick samples dropped or missing completion footer')
-    rows = []
-    for line in lines[1:]:
-        if line.startswith('#'):
-            continue
-        tick, timestamp, duration = line.split(',')
-        rows.append((int(tick), int(timestamp), float(duration)))
-    if len(rows) < 2:
-        raise ValueError('Insufficient tick samples')
-    end = rows[-1][1]
-    samples = [row for row in rows if end - row[1] <= seconds * 1_000_000_000]
-    if len(samples) < 2 or (end - samples[0][1]) < (seconds - 2) * 1_000_000_000:
+    # The window is anchored to the last tick. Find it without retaining the
+    # CSV, then keep only the selected floats needed for exact nearest ranks.
+    with path.open(encoding='utf8') as source:
+        if source.readline().rstrip('\n') != 'tick,monotonic_ns,duration_ms':
+            raise ValueError('Invalid tick CSV')
+        last = footer = None
+        for line in source:
+            if footer is not None:
+                raise ValueError('Unexpected data after tick completion footer')
+            if line.startswith('# dropped='):
+                footer = line.rstrip('\n')
+            elif not line.startswith('#'):
+                last = line
+        if footer != '# dropped=0':
+            raise ValueError('Tick samples dropped or missing completion footer')
+        if last is None:
+            raise ValueError('Insufficient tick samples')
+        _, timestamp, _ = last.split(',')
+        end = int(timestamp)
+        cutoff = end - seconds * 1_000_000_000
+
+        source.seek(0)
+        next(source)
+        start = previous = None
+        values = []
+        for line in source:
+            if line.startswith('#'):
+                continue
+            tick, timestamp, duration = line.split(',')
+            int(tick)  # Validate the tick number without retaining it.
+            now = int(timestamp)
+            if previous is not None and now <= previous:
+                raise ValueError('Tick timestamps must increase')
+            previous = now
+            value = float(duration)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError('Invalid tick duration')
+            if now >= cutoff:
+                if start is None:
+                    start = now
+                values.append(value)
+    if previous != end:
+        raise ValueError('Tick data changed during analysis')
+    if len(values) < 2 or end - start < (seconds - 2) * 1_000_000_000:
         raise ValueError('Sample window is shorter than requested')
-    values = sorted(row[2] for row in samples)
-    if not all(math.isfinite(value) and value >= 0 for value in values):
-        raise ValueError('Invalid tick duration')
+    values.sort()
     percentile = lambda p: values[math.ceil(p * len(values)) - 1]
-    elapsed = (samples[-1][1] - samples[0][1]) / 1e9
-    return {'samples': len(samples), 'seconds': elapsed, 'p50_mspt': percentile(.5),
+    elapsed = (end - start) / 1e9
+    return {'samples': len(values), 'seconds': elapsed, 'p50_mspt': percentile(.5),
             'p95_mspt': percentile(.95), 'p99_mspt': percentile(.99), 'max_mspt': values[-1],
-            'ticks_over_50ms': sum(v > 50 for v in values), 'observed_tps': (len(samples) - 1) / elapsed}
+            'ticks_over_50ms': sum(v > 50 for v in values), 'observed_tps': (len(values) - 1) / elapsed}
+
+
+def event_rows(path):
+    with path.open(encoding='utf8') as source:
+        for line in source:
+            yield json.loads(line)
+
+
+def analyze_bots(path, seconds, bots):
+    # Keep one first spawn per bot. A respawn does not restart the window.
+    spawned = {}
+    stop = None
+    previous = 0
+    for event in event_rows(path):
+        if stop is not None:
+            raise RuntimeError('Unexpected data after bot stop marker')
+        now = event['elapsedMs']
+        if not math.isfinite(now) or now < previous:
+            raise RuntimeError('Invalid bot timestamp')
+        previous = now
+        kind = event['event']
+        if kind in ('error', 'kicked', 'disconnect'):
+            raise RuntimeError('Bot did not remain connected for the full run')
+        if kind == 'spawn':
+            spawned.setdefault(event['username'], now)
+        if kind in ('game_rtt', 'probe_timeout') and event['username'] not in spawned:
+            raise RuntimeError('Probe without a matching bot spawn')
+        if kind == 'stop':
+            if event.get('reason') != 'duration' or now < seconds * 1000:
+                raise RuntimeError('Bot controller interrupted or stopped early')
+            stop = now
+    if stop is None:
+        raise RuntimeError('Bot event log lacks a stop marker')
+    cutoff = stop - seconds * 1000
+    if len(spawned) != bots or any(first > cutoff for first in spawned.values()):
+        raise RuntimeError('Not all bots spawned before the measurement window')
+
+    rtts = []
+    timeouts = 0
+    for event in event_rows(path):
+        if event['event'] not in ('game_rtt', 'probe_timeout') or event['elapsedMs'] < cutoff:
+            continue
+        if event['event'] == 'probe_timeout':
+            timeouts += 1
+        else:
+            value = event['rttMs']
+            if not math.isfinite(value) or value < 0:
+                raise RuntimeError('Invalid game round-trip duration')
+            rtts.append(value)
+    if not rtts:
+        raise RuntimeError('No game round-trip samples in the measurement window')
+    rtts.sort()
+    return {'samples': len(rtts), 'timeouts': timeouts,
+            'p50_ms': rtts[math.ceil(.5 * len(rtts)) - 1],
+            'p95_ms': rtts[math.ceil(.95 * len(rtts)) - 1],
+            'p99_ms': rtts[math.ceil(.99 * len(rtts)) - 1]}
+
+
+def analyze_resources(path, seconds):
+    last = None
+    for row in event_rows(path):
+        now = row['monotonic']
+        if not math.isfinite(now) or (last is not None and now <= last):
+            raise RuntimeError('Resource timestamps must increase')
+        last = now
+    if last is None:
+        raise RuntimeError('Insufficient server resource samples')
+    cutoff = last - seconds
+    previous = None
+    cpu = []
+    working_set = committed = 0
+    for row in event_rows(path):
+        if row['monotonic'] < cutoff:
+            continue
+        for key in ('server_working_set_bytes', 'server_commit_bytes', 'server_cpu_seconds'):
+            if not math.isfinite(row[key]) or row[key] < 0:
+                raise RuntimeError('Invalid resource counter')
+        working_set = max(working_set, row['server_working_set_bytes'])
+        committed = max(committed, row['server_commit_bytes'])
+        if previous is not None:
+            gap = row['monotonic'] - previous['monotonic']
+            delta = row['server_cpu_seconds'] - previous['server_cpu_seconds']
+            if not 0 < gap <= 15 or delta < 0:
+                raise RuntimeError('Invalid resource sample or monitoring gap over 15 seconds')
+            cpu.append(delta / gap * 100)
+        previous = row
+    if not cpu:
+        raise RuntimeError('Insufficient server resource samples')
+    return {'mean_cpu_percent_one_core': sum(cpu) / len(cpu),
+            'max_working_set_bytes': working_set, 'max_commit_bytes': committed}
+
 
 def run_one(suite, fixture, label, serial, args):
     available = memory()
@@ -205,7 +321,8 @@ def run_one(suite, fixture, label, serial, args):
                 time.sleep(2)
             env = os.environ.copy()
             env.pop('YUNQIMC_BENCH_SWITCH_SERVER', None)
-            env.update({'YUNQIMC_BENCH_PORT': str(PORT), 'YUNQIMC_BENCH_BOTS': str(args.bots),
+            env.update({'YUNQIMC_BENCH_HOST': '127.0.0.1', 'YUNQIMC_BENCH_PORT': str(PORT),
+                        'YUNQIMC_BENCH_BOTS': str(args.bots),
                         'YUNQIMC_BENCH_SECONDS': str(args.warmup + args.seconds + 30),
                         'YUNQIMC_BENCH_OUTPUT_DIR': str(run / 'bot-data')})
             with (run / 'bot.log').open('wb') as bot_log:
@@ -244,39 +361,13 @@ def run_one(suite, fixture, label, serial, args):
             bot_files = list((run / 'bot-data').glob('*.jsonl'))
             if len(bot_files) != 1:
                 raise RuntimeError('Expected exactly one bot event log')
-            bot_events = [json.loads(line) for line in bot_files[0].read_text(encoding='utf8').splitlines()]
-            spawned = {e.get('username') for e in bot_events if e['event'] == 'spawn'}
-            if len(spawned) != args.bots or any(e['event'] in ('error', 'kicked', 'disconnect') for e in bot_events):
-                raise RuntimeError('Bot did not remain connected for the full run')
             stop_process(server, 'stop')
         tick_files = list((server_dir / 'plugins/YunqiBench').glob('ticks-*.csv'))
         if len(tick_files) != 1:
             raise RuntimeError('Expected exactly one tick file')
         result = analyze(tick_files[0], args.seconds)
-        resource_rows = [json.loads(line) for line in events.read_text(encoding='utf8').splitlines()]
-        cutoff = resource_rows[-1]['monotonic'] - args.seconds
-        resource_rows = [row for row in resource_rows if row['monotonic'] >= cutoff]
-        if len(resource_rows) < 2:
-            raise RuntimeError('Insufficient server resource samples')
-        if any(b['monotonic'] - a['monotonic'] > 15 for a, b in zip(resource_rows, resource_rows[1:])):
-            raise RuntimeError('Resource monitoring had a gap over 15 seconds; run may have been interrupted')
-        cpu = [(b['server_cpu_seconds'] - a['server_cpu_seconds']) / (b['monotonic'] - a['monotonic']) * 100
-               for a, b in zip(resource_rows, resource_rows[1:])]
-        result['mean_cpu_percent_one_core'] = sum(cpu) / len(cpu)
-        result['max_working_set_bytes'] = max(row['server_working_set_bytes'] for row in resource_rows)
-        result['max_commit_bytes'] = max(row['server_commit_bytes'] for row in resource_rows)
-        stop_event = next((e for e in reversed(bot_events) if e['event'] == 'stop'), None)
-        if stop_event is None:
-            raise RuntimeError('Bot event log lacks a stop marker')
-        cutoff_ms = stop_event['elapsedMs'] - args.seconds * 1000
-        rtts = sorted(e['rttMs'] for e in bot_events if e['event'] == 'game_rtt' and e['elapsedMs'] >= cutoff_ms)
-        timeouts = sum(1 for e in bot_events if e['event'] == 'probe_timeout' and e['elapsedMs'] >= cutoff_ms)
-        if not rtts:
-            raise RuntimeError('No game round-trip samples in the measurement window')
-        result['game_rtt'] = {'samples': len(rtts), 'timeouts': timeouts,
-                              'p50_ms': rtts[math.ceil(.5 * len(rtts)) - 1],
-                              'p95_ms': rtts[math.ceil(.95 * len(rtts)) - 1],
-                              'p99_ms': rtts[math.ceil(.99 * len(rtts)) - 1]}
+        result.update(analyze_resources(events, args.seconds))
+        result['game_rtt'] = analyze_bots(bot_files[0], args.seconds, args.bots)
         result.update({'label': label, 'jar_sha256': metadata['jar_sha256'], 'bots': args.bots})
         (run / 'result.json').write_text(json.dumps(result, indent=2), encoding='utf8')
         return result

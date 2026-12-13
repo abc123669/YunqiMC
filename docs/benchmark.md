@@ -57,6 +57,32 @@ load checks produce `dist/load-10-report.json` and `dist/load-25-report.json`.
 A stopped or
 interrupted suite is recorded as incomplete rather than a successful result.
 
+## Offline checks for long-run logs (Python 3.10+, Node 22+)
+
+Run `python3 -m unittest discover -s bench -p 'test_*.py' -v` from the repository
+root. This needs no server, test world, npm install or Windows APIs. The tests
+generate synthetic CSV/JSONL files, including CRLF, nanosecond boundaries above
+JavaScript's safe integer range, invalid data, interrupted runs and respawns.
+
+Both tick readers stream the log and sort only the selected numeric durations
+for exact nearest-rank percentiles. Memory still scales with the selected
+sample count, not all input rows as objects. Their windows are **different**:
+
+- `summarize.mjs` selects `[warmup, warmup + duration)` relative to the first
+  tick. Its diagnostic output shows `dropped: null` for a missing footer, or
+  the reported count. Neither a missing footer nor a positive count is valid
+  evidence for a completed run.
+- `paired.py` measures the last requested seconds, including both endpoints.
+  It requires a final `# dropped=0` and rejects a window more than two seconds
+  short. Bot and resource windows are anchored to their own stop timestamp
+  and last sample respectively. The local paired controller pins the bot host
+  to loopback. Every bot must spawn by the start of the measured window and
+  the controller must finish by duration, not by a stop signal.
+
+Both readers reject non-increasing tick timestamps, non-finite or negative
+durations and trailing data after the completion footer. Offline replay checks
+the reporting tools, not the server's memory usage or tick rate.
+
 ## Isolated palette allocation check (JDK 21, Python 3.10+)
 
 This is a **single-method allocation comparison**. It does not start a server,
