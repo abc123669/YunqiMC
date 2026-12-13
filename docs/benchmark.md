@@ -166,3 +166,54 @@ interpret variation. Initialization and validation are outside the timed loops.
 Compare the raw pairs as well as medians, including the no-resize control:
 JIT and host variation can dominate short operations. Do not extrapolate
 these results to TPS, player counts, server RSS or redstone timing.
+
+## Offline region and packet compatibility (JDK 21)
+
+[ChunkArchiveProbe](../bench/chunk/ChunkArchiveProbe.java) loads the bundled server data pack,
+tags and world-generation registries. It never starts the game server, connects a client or
+accepts the EULA. **Use only fresh, disposable directories.** RegionFile opens files for
+writing even for a read check. Never pass in or copy an existing world.
+
+The fixture contains four chunks in one negative-X region, with sections Y = -4 through 19.
+It covers all 29,671 block states and 65 registered biomes, palette boundaries, stale
+palettes overwritten with air, fluids or redstone components, and synthetic layers.
+Each reader checks the region after close/reopen, NBT equality by tag (compound key order
+is not significant), section coordinates, block state and biome identity at every position,
+and exact packet bytes. It also decodes biome-only updates onto an existing section.
+The in-memory chunk-with-light envelope has empty heightmaps, light masks and block entity
+lists; there is no lighting computation, gameplay, network transport or player data.
+Paper's full `SerializableChunkData.parse` needs a live `ServerLevel`; the offline reader
+uses the block and biome codecs from the same `PalettedContainerFactory` instead.
+
+For a class-level comparison, first run the pinned Paper allocation check above.
+This POSIX example uses the same verified JARs and its single-class overlay.
+Keep all classpath entries absolute. A full server artifact is a separate test.
+
+```sh
+set -eu
+repo="$PWD"
+paper="$repo/run/paper"
+base="$paper/versions/1.21.11/paper-1.21.11.jar:$(find "$paper/libraries" -name '*.jar' | sort | paste -sd: -)"
+candidate="$repo/build/palette-comparison/overlay:$base"
+test -f "$repo/build/palette-comparison/overlay/net/minecraft/world/level/chunk/PalettedContainer.class"
+lab=$(mktemp -d)
+javac -proc:none -cp "$base" -d "$lab/classes" bench/chunk/ChunkArchiveProbe.java
+run() {
+  mkdir "$lab/$1"
+  if [ "$3" = read ]; then cp -R "$lab/$4/fixture" "$lab/$1/"; fi
+  (cd "$lab/$1" && java -Xmx512m -XX:ActiveProcessorCount=2 -Djava.awt.headless=true \
+    -cp "$lab/classes:$2" ChunkArchiveProbe "$3" && cat receipt.txt)
+}
+run paper "$base" write
+run candidate "$candidate" write
+run paper-self "$base" read paper
+run candidate-self "$candidate" read candidate
+run paper-from-candidate "$base" read candidate
+run candidate-from-paper "$candidate" read paper
+```
+
+A successful run writes a new receipt for each process: mode, chunks, sections, total
+packet bytes and SHA-256 over the eight packet bodies in fixture order. Each reader
+reconstructs the expected data locally; an absent or altered region or packet fails.
+Region file timestamps are not deterministic. These checks do not establish whole-world
+compatibility or any throughput, memory or tick-rate improvement.
