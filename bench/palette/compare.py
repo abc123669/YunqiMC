@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare pack() in pinned Paper 132 and a compiled YunqiMC class, using no worlds or servers."""
+"""Compare pack() and unpack() in pinned Paper 132 and a compiled YunqiMC class, using no worlds or servers."""
 import argparse
 import csv
 import hashlib
@@ -40,9 +40,12 @@ def run(args, label, iteration, golden, classpath, digest):
     for row, expected in zip(rows, golden):
         if any(row[key] != value for key, value in expected.items()):
             raise ValueError(f"Fixture or output mismatch in {stem.name}: {expected['kind']}/{expected['distinct']}")
-        amount = float(row["bytes_per_pack"])
-        if not math.isfinite(amount) or amount <= 0 or int(row["iterations"]) < 1:
-            raise ValueError(f"Invalid measurement in {stem.name}")
+        if int(row["iterations"]) != 1600:
+            raise ValueError(f"Unexpected iteration count in {stem.name}")
+        for metric in ("bytes_per_pack", "bytes_per_unpack", "ns_per_pack", "ns_per_unpack"):
+            amount = float(row[metric])
+            if not math.isfinite(amount) or amount <= 0:
+                raise ValueError(f"Invalid measurement in {stem.name}: {metric}")
     return rows
 
 
@@ -94,13 +97,14 @@ def main():
     for index, expected in enumerate(golden):
         kind, count = expected["kind"], int(expected["distinct"])
         values = {name: [sample[index] for sample in runs] for name, runs in samples.items()}
-        if len({row["iterations"] for runs in values.values() for row in runs}) != 1:
-            raise ValueError(f"Iteration count mismatch in {kind}/{count}")
-        allocations = {name: median(float(row["bytes_per_pack"]) for row in runs) for name, runs in values.items()}
         entry = {"kind": kind, "distinct": count, "output_sha256": expected["output_sha256"],
-                 "median_bytes_per_pack": allocations}
+                 "nbt_sha256": expected["nbt_sha256"]}
+        for op in ("pack", "unpack"):
+            allocations = {name: median(float(row[f"bytes_per_{op}"]) for row in runs)
+                           for name, runs in values.items()}
+            entry[f"median_bytes_per_{op}"] = allocations
+            print(f"{kind}/{count}: {allocations['paper']:.2f} -> {allocations['candidate']:.2f} B/{op}")
         summary["cases"].append(entry)
-        print(f"{kind}/{count}: {allocations['paper']:.2f} -> {allocations['candidate']:.2f} B/pack")
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf8")
 
 

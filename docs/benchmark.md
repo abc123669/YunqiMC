@@ -85,7 +85,7 @@ the reporting tools, not the server's memory usage or tick rate.
 
 ## Isolated palette allocation check (JDK 21, Python 3.10+)
 
-This is a **single-method allocation comparison**. It does not start a server,
+This compares **palette method allocations**. It does not start a server,
 read or modify a world, time a tick, or estimate total memory or player capacity.
 Use a clean directory for Paper; do not point this at a running installation.
 
@@ -118,15 +118,20 @@ These are **not** hashes of complete region files. The verifier checks every run
 against [golden.csv](../bench/palette/golden.csv), captured independently from
 the official Mojang 1.21.11 server classes (bundler SHA-256
 `f83b8e093865806f931c7e34aae41b177d4c076335263dd124c75d6d65dd1726`).
-The digest input is big-endian: stored width and palette length as two int32s,
+The `output_sha256` input is big-endian: stored width and palette length as two int32s,
 each ordered registry ID as int32, a one-byte storage-present flag, then the
-stored int64s. These fixtures are version-specific; recheck the vanilla output
-instead of copying candidate output when upgrading.
+stored int64s. The separate `nbt_sha256` covers the uncompressed binary palette
+compound written by `NbtIo.write`, using `codecRW`, `NbtOps` and `Codec.INT` for
+synthetic registry IDs. These fixtures are version-specific; recheck the vanilla
+output instead of copying candidate output when upgrading.
 
-The primary metric is current-thread bytes allocated per `pack()` call via the
-HotSpot management bean, not retained heap. Each fresh JVM warms all shapes,
-then executes 800 warm-up and 1,600 measured calls per shape. Order alternates
-by pair. Raw CSV and class hashes are kept alongside `summary.json`; compare
-medians per shape, not a weighted server-wide estimate. Raw wall time includes
-VM and host noise and is diagnostic only. Use the full paired suite above for
-any server-level conclusion.
+The primary metrics are current-thread bytes allocated per `pack()` and
+`unpack()` call via the HotSpot management bean, not retained heap. The read
+loop reuses an immutable list and the packed words, and includes a fresh stream
+and input wrapper for each decode. All positions are checked for identity and
+the NBT is encoded outside the measured loops. Each fresh JVM warms all shapes,
+then executes 800 warm-up and 1,600 measured calls **per method per shape**.
+Order alternates by pair. Raw CSV and class hashes are kept alongside
+`summary.json`; compare medians per shape, not a weighted server-wide estimate.
+Raw wall time includes VM and host noise and is diagnostic only. Use the full
+paired suite above for any server-level conclusion.

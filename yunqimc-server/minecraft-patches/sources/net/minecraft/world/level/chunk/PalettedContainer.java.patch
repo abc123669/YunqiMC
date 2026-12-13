@@ -1,6 +1,21 @@
 --- a/net/minecraft/world/level/chunk/PalettedContainer.java
 +++ b/net/minecraft/world/level/chunk/PalettedContainer.java
-@@ -342,9 +_,27 @@
+@@ -320,8 +_,12 @@
+                     } else {
+-                        Palette<T> palette1 = new HashMapPalette<>(i, list);
++                        // YunqiMC - this temporary palette only maps stored IDs to values.
++                        Palette<T> palette1 = yunqiReadOnlyPalette(i, list);
+                         SimpleBitStorage simpleBitStorage = new SimpleBitStorage(i, entryCount, longs);
+                         Palette<T> palette2 = configurationForPaletteSize.createPalette(strategy, list);
+-                        int[] ints = reencodeContents(simpleBitStorage, palette1, palette2);
++                        final int slot = yunqiScratchSlot(simpleBitStorage, entryCount);
++                        final int[][] scratch = yunqiTakeScratch(slot);
++                        int[] ints = reencodeContents(simpleBitStorage, palette1, palette2, scratch);
+                         palette = palette2;
+                         bitStorage = new SimpleBitStorage(configurationForPaletteSize.bitsInMemory(), entryCount, ints);
++                        yunqiReturnScratch(slot, scratch);
+                     }
+@@ -342,9 +_,24 @@
          try {
              BitStorage bitStorage = this.data.storage;
              Palette<T> palette = this.data.palette;
@@ -20,11 +35,8 @@
 +            HashMapPalette<T> hashMapPalette = new HashMapPalette<>(scratchBits);
              int entryCount = strategy.entryCount();
 -            int[] ints = reencodeContents(bitStorage, palette, hashMapPalette);
-+            // Only standard storage overwrites all 4096 indices. Slot [1] holds up to 256 local ID mappings.
-+            final int slot = size == 4096 && size == entryCount && bitStorage.getClass() == SimpleBitStorage.class
-+                ? ((int) Thread.currentThread().threadId() & (YUNQI_PACK_SCRATCH.length() - 1)) : -1;
-+            int[][] scratch = slot < 0 ? null : YUNQI_PACK_SCRATCH.getAndSet(slot, null);
-+            if (slot >= 0 && scratch == null) scratch = new int[][] {new int[size], new int[256]};
++            final int slot = yunqiScratchSlot(bitStorage, entryCount);
++            final int[][] scratch = yunqiTakeScratch(slot);
 +            int[] ints = reencodeContents(bitStorage, palette, hashMapPalette, scratch);
 +            // YunqiMC end
              Configuration configurationForPaletteSize = strategy.getConfigurationForPaletteSize(hashMapPalette.getSize());
@@ -33,27 +45,52 @@
 @@ -358,4 +_,6 @@
              var14 = new PalettedContainerRO.PackedData<>(hashMapPalette.getEntries(), optional, i);
 +            // YunqiMC - SimpleBitStorage copied the indices; the returned stream only owns long[] data.
-+            if (slot >= 0) YUNQI_PACK_SCRATCH.compareAndSet(slot, null, scratch);
++            yunqiReturnScratch(slot, scratch);
          } finally {
              this.release();
          }
-@@ -366,5 +_,18 @@
+@@ -366,5 +_,42 @@
 +    // YunqiMC - Four detached slots retain at most 68 KiB of index data. A concurrent or
-+    // nested borrower allocates instead of waiting; a failed pack leaves no buffer in use.
-+    private static final java.util.concurrent.atomic.AtomicReferenceArray<int[][]> YUNQI_PACK_SCRATCH =
++    // nested borrower allocates instead of waiting; failed operations discard their scratch.
++    private static final java.util.concurrent.atomic.AtomicReferenceArray<int[][]> YUNQI_RECODE_SCRATCH =
 +        new java.util.concurrent.atomic.AtomicReferenceArray<>(4);
 +
-     private static <T> int[] reencodeContents(BitStorage bitStorage, Palette<T> oldPalette, Palette<T> newPalette) {
--        int[] ints = new int[bitStorage.getSize()];
-+        return reencodeContents(bitStorage, oldPalette, newPalette, null);
++    // Only standard storage overwrites all 4096 indices. Slot [1] holds up to 256 local ID mappings.
++    private static int yunqiScratchSlot(BitStorage storage, int size) {
++        return size == 4096 && storage.getClass() == SimpleBitStorage.class && storage.getSize() == size
++            ? ((int) Thread.currentThread().threadId() & (YUNQI_RECODE_SCRATCH.length() - 1)) : -1;
 +    }
 +
++    private static int[][] yunqiTakeScratch(int slot) {
++        if (slot < 0) return null;
++        final int[][] scratch = YUNQI_RECODE_SCRATCH.getAndSet(slot, null);
++        return scratch != null ? scratch : new int[][] {new int[4096], new int[256]};
++    }
++
++    private static void yunqiReturnScratch(int slot, int[][] scratch) {
++        if (slot >= 0) YUNQI_RECODE_SCRATCH.compareAndSet(slot, null, scratch);
++    }
++
++    // Never do reverse lookups here. LinearPalette.create takes a positional snapshot and
++    // valueFor is O(1). Keep Paper's handling of null entries, unusual widths and linked lists.
++    private static <T> Palette<T> yunqiReadOnlyPalette(int bits, List<T> entries) {
++        if (bits < 1 || bits > 12 || !(entries instanceof java.util.RandomAccess) || entries.size() > (1 << bits)) {
++            return new HashMapPalette<>(bits, entries);
++        }
++        for (int i = 0, size = entries.size(); i < size; ++i) {
++            if (entries.get(i) == null) return new HashMapPalette<>(bits, entries);
++        }
++        return LinearPalette.create(bits, entries);
++    }
++
+-    private static <T> int[] reencodeContents(BitStorage bitStorage, Palette<T> oldPalette, Palette<T> newPalette) {
+-        int[] ints = new int[bitStorage.getSize()];
 +    private static <T> int[] reencodeContents(BitStorage bitStorage, Palette<T> oldPalette, Palette<T> newPalette, int[][] scratch) {
 +        int[] ints = scratch == null ? new int[bitStorage.getSize()] : scratch[0];
          bitStorage.unpack(ints);
          PaletteResize<T> paletteResize = PaletteResize.noResizeExpected();
 +        // Memoize identity lookups only for standard local palettes, never registry callbacks.
-+        final int[] remap = scratch != null && bitStorage.getBits() <= 8
++        final int[] remap = scratch != null && bitStorage.getBits() <= 8 && newPalette.getClass() == HashMapPalette.class
 +            && (oldPalette.getClass() == LinearPalette.class || oldPalette.getClass() == HashMapPalette.class) ? scratch[1] : null;
 +        if (remap != null) Arrays.fill(remap, 0, 1 << bitStorage.getBits(), -1);
          int i = -1;

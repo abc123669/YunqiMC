@@ -39,19 +39,27 @@ New YunqiMC code and patches are GPL-3.0-only. Paper and upstream copyrights
 and licenses continue to apply to their contributions. The template and Paper
 project have independent authors and are not represented as YunqiMC authors.
 
-## Section palette packing
+## Section palette packing and unpacking
 
-Only the transient storage used by `PalettedContainer.pack` changes. A standard
+`PalettedContainer.pack` uses less temporary storage. A standard
 zero-bit, single-value section gets a detached mutable palette and no packed
 words. Temporary maps cannot need more distinct IDs than the number of positions;
 the output width is still selected by the Minecraft strategy after re-encoding.
 
-A standard 4,096-position `SimpleBitStorage` can borrow an index array and a
-256-entry local-ID map. Four slots retain at most 68 KiB of integer payload in
+When `unpack` must convert saved indices to global registry IDs, its temporary
+palette is read only by index. For non-null, random-access lists with ordinary
+stored widths, a `LinearPalette` snapshot supplies those lookups without building
+a reverse hash table. Fallbacks preserve the original handling of missing entries
+and sequential lists. The live palette and bit width are still selected by
+Minecraft. Already-compatible and single-value sections skip this conversion.
+
+Both paths share the same scratch space. A standard 4,096-position
+`SimpleBitStorage` can borrow an index array and a 256-entry local-ID map.
+Four slots retain at most 68 KiB of integer payload in
 total, independent of world, player or thread count. This bounds retained scratch
 space, not concurrent allocations. A borrower atomically removes its pair; on
 a collision or nested call it allocates rather than waiting. The arrays only
-return after the packed words have their own backing storage. Exceptions discard
+return after the target words have been copied. Exceptions discard
 the pair. Custom storage and other sizes allocate normally; local-ID caching
 is restricted to standard compact palettes and never skips registry callbacks.
 

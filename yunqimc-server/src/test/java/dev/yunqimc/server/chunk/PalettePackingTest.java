@@ -3,9 +3,16 @@ package dev.yunqimc.server.chunk;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.mojang.serialization.Codec;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
@@ -16,7 +23,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.LongStream;
 import net.minecraft.core.IdMap;
 import net.minecraft.core.IdMapper;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.util.SimpleBitStorage;
+import net.minecraft.world.level.chunk.MissingPaletteEntryException;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerRO.PackedData;
 import net.minecraft.world.level.chunk.Strategy;
@@ -72,6 +83,100 @@ class PalettePackingTest {
         final PackedData<Value> missing = new PackedData<>(pair, Optional.empty(), 4);
         for (final PackedData<Value> invalid : List.of(wrongBits, missing)) {
             assertTrue(PalettedContainer.unpack(BLOCKS, invalid, pair.getFirst(), null).error().isPresent());
+        }
+    }
+
+    private static PackedData<Value> stored(final List<Value> entries, final int bits, final int[] indices) {
+        final SimpleBitStorage data = new SimpleBitStorage(bits, indices.length, indices);
+        return new PackedData<>(entries, Optional.of(LongStream.of(data.getRaw())), bits);
+    }
+
+    @Test void globalDecodeRespectsStoredOrderAndRepeatedEntries() {
+        for (final var strategy : List.of(BLOCKS, BIOMES)) {
+            final int count = strategy == BLOCKS ? 257 : 9;
+            final int bits = strategy == BLOCKS ? 9 : 4;
+            final List<Value> entries = new ArrayList<>();
+            for (int i = 0; i < count; ++i) entries.add(IDS.byId(32000 - i));
+            entries.set(4, entries.getFirst());
+            final int[] indices = new int[strategy.entryCount()];
+            for (int i = 0; i < indices.length; ++i) indices[i] = i % count;
+            for (final var input : List.of(entries, List.copyOf(entries), new LinkedList<>(entries))) {
+                final var decoded = PalettedContainer.unpack(strategy, stored(input, bits, indices), IDS.byId(0), null).getOrThrow();
+                for (int i = 0; i < indices.length; ++i) assertSame(entries.get(indices[i]), decoded.get(i));
+            }
+        }
+    }
+
+    @Test void invalidGlobalIndicesAndLengthsKeepPaperFailures() {
+        final List<Value> entries = new ArrayList<>();
+        for (int i = 0; i < 257; ++i) entries.add(IDS.byId(i));
+        final int[] indices = new int[BLOCKS.entryCount()];
+        indices[indices.length - 1] = 257;
+        assertThrows(MissingPaletteEntryException.class,
+            () -> PalettedContainer.unpack(BLOCKS, stored(entries, 9, indices), IDS.byId(0), null));
+        entries.set(256, null);
+        indices[indices.length - 1] = 256;
+        assertThrows(MissingPaletteEntryException.class,
+            () -> PalettedContainer.unpack(BLOCKS, stored(entries, 9, indices), IDS.byId(0), null));
+        entries.set(256, IDS.byId(256));
+        final var truncated = new PackedData<>(entries, Optional.of(LongStream.of(0L)), 9);
+        assertTrue(PalettedContainer.unpack(BLOCKS, truncated, IDS.byId(0), null).error().isPresent());
+    }
+
+    @Test void globalDecodePreservesRegistryCallbacksAndSurvivesReentry() {
+        final class Registry implements IdMap<Value> {
+            int lookups;
+            Runnable callback;
+
+            @Override public int getId(Value value) {
+                ++this.lookups;
+                if (this.callback != null) {
+                    final Runnable action = this.callback;
+                    this.callback = null;
+                    action.run();
+                }
+                return IDS.getId(value);
+            }
+            @Override public int size() { return IDS.size(); }
+            @Override public Iterator<Value> iterator() { return IDS.iterator(); }
+            @Override public Value byId(int index) { return IDS.byId(index); }
+        }
+        final Registry registry = new Registry();
+        final Strategy<Value> strategy = Strategy.createForBlockStates(registry);
+        final List<Value> entries = new ArrayList<>();
+        for (int i = 0; i < 257; ++i) entries.add(IDS.byId(31000 - i));
+        final int[] indices = new int[BLOCKS.entryCount()];
+        for (int i = 0; i < indices.length; ++i) indices[i] = (i / 2) % entries.size();
+        registry.callback = () -> { throw new IllegalStateException("interrupted lookup"); };
+        assertThrows(IllegalStateException.class,
+            () -> PalettedContainer.unpack(strategy, stored(entries, 9, indices), IDS.byId(0), null));
+        final var other = filled(BLOCKS, 512);
+        registry.lookups = 0;
+        registry.callback = () -> PalettedContainer.unpack(BLOCKS, other.pack(BLOCKS), IDS.byId(0), null).getOrThrow();
+        final var decoded = PalettedContainer.unpack(strategy, stored(entries, 9, indices), IDS.byId(0), null).getOrThrow();
+        assertNull(registry.callback);
+        assertEquals(indices.length / 2, registry.lookups);
+        for (int i = 0; i < indices.length; ++i) assertSame(entries.get(indices[i]), decoded.get(i));
+    }
+
+    @Test void binaryNbtCodecRoundTripAcrossPaletteThresholds() throws IOException {
+        final Codec<Value> ids = Codec.INT.xmap(IDS::byId, IDS::getId);
+        for (final var strategy : List.of(BLOCKS, BIOMES)) {
+            final var codec = PalettedContainer.codecRW(ids, strategy, IDS.byId(0), null);
+            final int[] counts = strategy == BLOCKS ? new int[] {1, 16, 256, 257, 4096} : new int[] {1, 8, 9, 64};
+            for (final int count : counts) {
+                final var section = filled(strategy, count);
+                final CompoundTag tag = (CompoundTag) codec.encodeStart(NbtOps.INSTANCE, section).getOrThrow();
+                final var buffer = new ByteArrayOutputStream();
+                try (var out = new DataOutputStream(buffer)) {
+                    NbtIo.write(tag, out);
+                }
+                try (var in = new DataInputStream(new ByteArrayInputStream(buffer.toByteArray()))) {
+                    final var decoded = codec.parse(NbtOps.INSTANCE, NbtIo.read(in)).getOrThrow();
+                    assertEquals(0, in.available());
+                    for (int i = 0; i < strategy.entryCount(); ++i) assertSame(section.get(i), decoded.get(i));
+                }
+            }
         }
     }
 
@@ -141,8 +246,10 @@ class PalettePackingTest {
                     final PalettedContainer<Value> other = filled(BLOCKS, 31);
                     for (int j = 0; j < 32; ++j) {
                         final var result = section.pack(BLOCKS);
+                        final var decoded = PalettedContainer.unpack(BLOCKS, section.pack(BLOCKS), IDS.byId(0), null).getOrThrow();
                         other.pack(BLOCKS);
                         assertArrayEquals(expected, result.storage().orElseThrow().toArray());
+                        for (int k = 0; k < BLOCKS.entryCount(); ++k) assertSame(section.get(k), decoded.get(k));
                     }
                     return null;
                 }));
