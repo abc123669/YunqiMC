@@ -43,6 +43,24 @@ time and timeouts. This includes game scheduling and is not a pure network RTT.
 RTT percentiles include timely replies only; timeouts and late replies are
 recorded separately in the raw bot event log and the timeout count.
 
+Read the process counters in each `result.json` separately:
+
+- `max_working_set_bytes` and `max_commit_bytes` are the largest **sampled**
+  values in the measured window, normally sampled every two seconds.
+- `process_peak_working_set_bytes` and `process_peak_commit_bytes` are Windows
+  high-water marks from process creation through the last sample. These include
+  startup and warmup, can catch peaks between samples, and do **not** cover
+  shutdown. Older logs without these fields cannot establish those peaks.
+- `resource_samples` and `resource_sample_seconds` describe the observations
+  in the window. CPU percent uses cumulative CPU divided by elapsed time,
+  relative to one core. The log must span the requested duration. A leading
+  sample more than three seconds late or a monitoring gap over 15 seconds
+  overlapping the window invalidates the run.
+
+Neither metric is Java heap use or whole-host memory. The standard runs use
+`-Xms512M -Xmx1536M`, **not** a 512 MiB process limit. A sampled maximum below
+512 MiB is not proof that a server fits that budget.
+
 `python bench/longrun.py` runs the full paired suite, then short 10- and
 25-bot load checks and one guarded 24-hour YunqiMC soak with five bots. It stops if any run fails or the resource reserve
 is exhausted and writes its stage to the ignored `bench/longrun-status.json`.

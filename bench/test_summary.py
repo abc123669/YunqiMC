@@ -1,12 +1,14 @@
 """Offline regression tests: no server, world fixture or npm packages required."""
+import ctypes
 import json
 import math
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from paired import analyze, analyze_bots, analyze_resources
+from paired import ProcessMemory, analyze, analyze_bots, analyze_resources, process_sample
 
 
 class SummaryTest(unittest.TestCase):
@@ -138,7 +140,52 @@ class SummaryTest(unittest.TestCase):
         entry = self.resource
         rows = [entry(0, 0, 1000, 2000), entry(2, 100), entry(4, 101, 20), entry(6, 104, 12, 90)]
         self.assertEqual(analyze_resources(self.events(rows), 4),
-                         dict(mean_cpu_percent_one_core=100, max_working_set_bytes=20, max_commit_bytes=90))
+                         dict(resource_samples=3, resource_sample_seconds=4,
+                              mean_cpu_percent_one_core=100, max_working_set_bytes=20, max_commit_bytes=90))
+        irregular = [entry(0, 0), entry(1, 1), entry(10, 1)]
+        self.assertEqual(analyze_resources(self.events(irregular), 10)['mean_cpu_percent_one_core'], 10)
+
+    def test_resource_span_and_leading_gaps(self):
+        entry = self.resource
+        for rows, seconds in (([entry(0, 0), entry(2, 1)], 86400),
+                              ([entry(0, 0), entry(21, 2), entry(23, 3)], 4),
+                              ([entry(0, 0), entry(10, 2), entry(12, 3)], 10)):
+            with self.subTest(rows=rows), self.assertRaises(RuntimeError):
+                analyze_resources(self.events(rows), seconds)
+
+    def test_process_high_water_is_not_the_sampled_maximum(self):
+        mib = 1024**2
+
+        def counters(handle, pointer, size):
+            self.assertEqual(size, ctypes.sizeof(ProcessMemory))
+            info = ctypes.cast(pointer, ctypes.POINTER(ProcessMemory)).contents
+            info.working_set, info.pagefile_usage = 200*mib, 250*mib
+            info.peak_working_set, info.peak_pagefile_usage = 600*mib, 700*mib
+            return True
+
+        # Verify the field mapping, not Windows itself.
+        with patch.object(ctypes, 'windll', create=True) as windows:
+            windows.kernel32.OpenProcess.return_value = 42
+            windows.psapi.GetProcessMemoryInfo.side_effect = counters
+            sample = process_sample(123)
+            windows.kernel32.CloseHandle.assert_called_once()
+        rows = [dict(sample, monotonic=t) for t in (0, 2, 4, 6)]
+        result = analyze_resources(self.events(rows), 4)
+        self.assertEqual(result['max_working_set_bytes'], 200*mib)
+        self.assertEqual(result['max_commit_bytes'], 250*mib)
+        self.assertEqual(result['process_peak_working_set_bytes'], 600*mib)
+        self.assertEqual(result['process_peak_commit_bytes'], 700*mib)
+
+    def test_inconsistent_high_water_marks_rejected_even_across_warmup(self):
+        base = dict(self.resource(0, 1), server_peak_working_set_bytes=20, server_peak_commit_bytes=25)
+        last = dict(base, monotonic=4)
+        for bad in (self.resource(2, 1), dict(self.resource(2, 1), server_peak_commit_bytes=25),
+                    dict(base, monotonic=2, server_peak_working_set_bytes=19),
+                    dict(base, monotonic=2, server_peak_commit_bytes=10),
+                    dict(base, monotonic=2, server_peak_commit_bytes=math.inf),
+                    dict(base, monotonic=2, server_working_set_bytes=True)):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                analyze_resources(self.events([base, bad, last]), 2)
 
     def test_resource_gaps_and_invalid_counters(self):
         entry = self.resource
@@ -146,7 +193,7 @@ class SummaryTest(unittest.TestCase):
                      [entry(1, 4), entry(2, 3)], [entry(0, 1), entry(1, 2, -10)],
                      [entry(1, 2), entry(math.nan, 3)]):
             with self.subTest(rows=rows), self.assertRaises(RuntimeError):
-                analyze_resources(self.events(rows), 30)
+                analyze_resources(self.events(rows), 1)
 
 
 if __name__ == '__main__':

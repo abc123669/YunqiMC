@@ -65,7 +65,9 @@ def process_sample(pid):
             raise OSError('Cannot read benchmark process memory')
         ticks = (system.high << 32) + system.low + (user.high << 32) + user.low
         return {'server_cpu_seconds': ticks / 10_000_000, 'server_working_set_bytes': info.working_set,
-                'server_commit_bytes': info.pagefile_usage}
+                'server_commit_bytes': info.pagefile_usage,
+                'server_peak_working_set_bytes': info.peak_working_set,
+                'server_peak_commit_bytes': info.peak_pagefile_usage}
     finally:
         kernel.CloseHandle(ctypes.c_void_p(handle))
 
@@ -213,37 +215,58 @@ def analyze_bots(path, seconds, bots):
 
 
 def analyze_resources(path, seconds):
-    last = None
+    first = last = None
     for row in event_rows(path):
         now = row['monotonic']
-        if not math.isfinite(now) or (last is not None and now <= last):
+        if type(now) not in (int, float) or not math.isfinite(now) or (last is not None and now <= last):
             raise RuntimeError('Resource timestamps must increase')
+        if first is None:
+            first = now
         last = now
-    if last is None:
-        raise RuntimeError('Insufficient server resource samples')
+    if first is None or seconds <= 0 or last - first < seconds:
+        raise RuntimeError('Resource log does not cover the requested window')
     cutoff = last - seconds
-    previous = None
-    cpu = []
-    working_set = committed = 0
+    previous = start = None
+    samples = working_set = committed = 0
+    # A process high-water mark includes startup and can catch spikes *between*
+    # samples. Never replace it with a window maximum in legacy logs.
+    has_peaks = None
+    peak_keys = ('server_peak_working_set_bytes', 'server_peak_commit_bytes')
+    current_keys = ('server_working_set_bytes', 'server_commit_bytes')
     for row in event_rows(path):
-        if row['monotonic'] < cutoff:
-            continue
-        for key in ('server_working_set_bytes', 'server_commit_bytes', 'server_cpu_seconds'):
-            if not math.isfinite(row[key]) or row[key] < 0:
-                raise RuntimeError('Invalid resource counter')
-        working_set = max(working_set, row['server_working_set_bytes'])
-        committed = max(committed, row['server_commit_bytes'])
+        cpu = row['server_cpu_seconds']
+        if type(cpu) not in (int, float) or not math.isfinite(cpu) or cpu < 0:
+            raise RuntimeError('Invalid CPU counter')
+        if has_peaks is None:
+            has_peaks = all(key in row for key in peak_keys)
+        for key, peak in zip(current_keys, peak_keys):
+            if type(row[key]) is not int or row[key] < 0 or (peak in row) != has_peaks:
+                raise RuntimeError('Invalid or inconsistent memory counters')
+            if has_peaks and (type(row[peak]) is not int or row[peak] < row[key]
+                              or (previous is not None and row[peak] < previous[peak])):
+                raise RuntimeError('Invalid process high-water mark')
         if previous is not None:
             gap = row['monotonic'] - previous['monotonic']
-            delta = row['server_cpu_seconds'] - previous['server_cpu_seconds']
-            if not 0 < gap <= 15 or delta < 0:
+            if gap <= 0 or (row['monotonic'] > cutoff and gap > 15) or cpu < previous['server_cpu_seconds']:
                 raise RuntimeError('Invalid resource sample or monitoring gap over 15 seconds')
-            cpu.append(delta / gap * 100)
         previous = row
-    if not cpu:
-        raise RuntimeError('Insufficient server resource samples')
-    return {'mean_cpu_percent_one_core': sum(cpu) / len(cpu),
-            'max_working_set_bytes': working_set, 'max_commit_bytes': committed}
+        if row['monotonic'] < cutoff:
+            continue
+        if start is None:
+            start = row
+        samples += 1
+        working_set = max(working_set, row['server_working_set_bytes'])
+        committed = max(committed, row['server_commit_bytes'])
+    if samples < 2 or previous['monotonic'] != last or start['monotonic'] - cutoff > 3:
+        raise RuntimeError('Insufficient or changed server resource samples')
+    elapsed = last - start['monotonic']
+    result = {'resource_samples': samples, 'resource_sample_seconds': elapsed,
+              'mean_cpu_percent_one_core': (previous['server_cpu_seconds'] - start['server_cpu_seconds']) * 100 / elapsed,
+              'max_working_set_bytes': working_set, 'max_commit_bytes': committed}
+    if has_peaks:
+        result.update(process_peak_working_set_bytes=previous[peak_keys[0]],
+                      process_peak_commit_bytes=previous[peak_keys[1]])
+    return result
 
 
 def run_one(suite, fixture, label, serial, args):
