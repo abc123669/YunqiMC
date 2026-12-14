@@ -15,6 +15,8 @@ import subprocess
 import sys
 import time
 
+from longrun import STAGES, run_directory
+
 ROOT = Path(__file__).resolve().parent.parent
 BENCH = ROOT / 'bench'
 PAPER = ROOT / 'run/paper/paper-1.21.11-132.jar'
@@ -392,11 +394,26 @@ def run_one(suite, fixture, label, serial, args):
         result.update(analyze_resources(events, args.seconds))
         result['game_rtt'] = analyze_bots(bot_files[0], args.seconds, args.bots)
         result.update({'label': label, 'jar_sha256': metadata['jar_sha256'], 'bots': args.bots})
+        if args.longrun_id:
+            result.update(longrun_id=args.longrun_id, stage=args.stage)
         (run / 'result.json').write_text(json.dumps(result, indent=2), encoding='utf8')
         return result
     finally:
         stop_process(bot)
         stop_process(server, 'stop')
+
+def schedule(pairs, smoke):
+    if smoke:
+        return [[1, ['paper', 'yunqi_off'], 'yunqi_off']]
+    randomizer = random.Random(20261105)
+    plan = []
+    for index in range(1, pairs + 1):
+        for pair in (['paper', 'yunqi_off'], ['yunqi_off', 'yunqi_on']):
+            order = pair.copy()
+            randomizer.shuffle(order)
+            plan.extend([index, pair, label] for label in order)
+    return plan
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -405,12 +422,18 @@ def main():
     parser.add_argument('--pairs', type=int, default=5)
     parser.add_argument('--bots', type=int, default=5)
     parser.add_argument('--smoke', action='store_true', help='Run one YunqiMC case only; not a comparison')
+    parser.add_argument('--longrun-id', help=argparse.SUPPRESS)
+    parser.add_argument('--stage', choices=STAGES, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if os.name != 'nt' or args.warmup < 0 or args.seconds < 5 or not 1 <= args.pairs <= 20 or not 1 <= args.bots <= 32:
         raise SystemExit('Requires Windows; warmup >= 0, seconds >= 5, pairs 1..20, bots 1..32')
     if not PAPER.exists() or not YUNQI.exists():
         raise SystemExit('Build YunqiMC and download the pinned Paper 132 baseline first')
     suite = BENCH / 'suite-runs' / dt.datetime.now().strftime('%Y%m%d-%H%M%S')
+    if args.longrun_id is not None or args.stage is not None:
+        if not args.longrun_id or not args.stage or any(vars(args)[k] != v for k, v in STAGES[args.stage].items()):
+            parser.error('Missing longrun identity or unexpected stage settings')
+        suite = run_directory(BENCH, args.longrun_id) / args.stage
     suite.mkdir(parents=True, exist_ok=False)
     fixture = suite / 'fixture'
     fixture.mkdir()
@@ -424,15 +447,7 @@ def main():
     shutil.copy2(SOURCE / 'eula.txt', fixture / 'eula.txt')
     inputs = {str(p.relative_to(fixture)): digest(p) for p in fixture.rglob('*') if p.is_file()}
     (suite / 'inputs.json').write_text(json.dumps(inputs, indent=2), encoding='utf8')
-    randomizer = random.Random(20261105)
-    plan = []
-    for index in range(args.pairs):
-        for pair in [('paper', 'yunqi_off'), ('yunqi_off', 'yunqi_on')]:
-            order = list(pair)
-            randomizer.shuffle(order)
-            plan.extend((index + 1, pair, label) for label in order)
-    if args.smoke:
-        plan = [(1, ('paper', 'yunqi_off'), 'yunqi_off')]
+    plan = schedule(args.pairs, args.smoke)
     (suite / 'plan.json').write_text(json.dumps({'args': vars(args), 'plan': plan}, indent=2), encoding='utf8')
     print(f'YunqiMC paired benchmark output: {suite}', flush=True)
     for serial, (pair_index, pair, label) in enumerate(plan, 1):

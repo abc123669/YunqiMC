@@ -2,44 +2,64 @@
 """Run the formal paired suite, followed by a guarded 24-hour soak."""
 import datetime as dt
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import uuid
 
-bench = Path(__file__).resolve().parent
-status_path = bench / 'longrun-status.json'
+BENCH = Path(__file__).resolve().parent
+STAGES = {
+    'paired': dict(smoke=False, pairs=5, warmup=300, seconds=600, bots=5),
+    'load-10': dict(smoke=True, pairs=1, warmup=60, seconds=180, bots=10),
+    'load-25': dict(smoke=True, pairs=1, warmup=60, seconds=180, bots=25),
+    'soak': dict(smoke=True, pairs=1, warmup=300, seconds=86400, bots=5),
+}
 
-def status(stage, **extra):
-    temporary = status_path.with_suffix('.tmp')
-    temporary.write_text(json.dumps({'stage': stage, 'updated_utc': dt.datetime.now(dt.timezone.utc).isoformat(), **extra}, indent=2), encoding='utf8')
-    temporary.replace(status_path)
-    print(stage, extra, flush=True)
+
+def run_directory(bench, run_id):
+    if not re.fullmatch('[0-9a-f]{32}', run_id):
+        raise ValueError('Invalid longrun ID')
+    return bench / 'suite-runs' / run_id
+
+
+def status(directory, stage, **extra):
+    data = dict(longrun_id=directory.name, supervisor_pid=os.getpid(), stage=stage,
+                updated_utc=dt.datetime.now(dt.timezone.utc).isoformat(), **extra)
+    text = json.dumps(data, indent=2)
+    # The global file is for discovery. Monitors only read their own run's status.
+    for path in (directory / 'status.json', BENCH / 'longrun-status.json'):
+        temporary = directory / 'status.tmp'
+        temporary.write_text(text, encoding='utf8')
+        temporary.replace(path)
+    print(stage, directory, extra, flush=True)
+
 
 def main():
-    status('paired-running')
-    result = subprocess.run([sys.executable, '-u', str(bench / 'paired.py')], cwd=bench.parent)
-    if result.returncode:
-        status('paired-failed', returncode=result.returncode)
-        return result.returncode
-    for bots in (10, 25):
-        status(f'load-{bots}-running')
-        result = subprocess.run([sys.executable, '-u', str(bench / 'paired.py'), '--smoke', '--pairs', '1',
-                                 '--warmup', '60', '--seconds', '180', '--bots', str(bots)], cwd=bench.parent)
-        if result.returncode:
-            status(f'load-{bots}-failed', returncode=result.returncode)
-            return result.returncode
-    status('soak-running')
-    result = subprocess.run([sys.executable, '-u', str(bench / 'paired.py'), '--smoke', '--pairs', '1',
-                             '--warmup', '300', '--seconds', '86400', '--bots', '5'], cwd=bench.parent)
-    if result.returncode:
-        status('soak-failed', returncode=result.returncode)
-        return result.returncode
-    status('completed')
+    directory = run_directory(BENCH, uuid.uuid4().hex)
+    directory.mkdir(parents=True, exist_ok=False)
+    try:
+        for stage, args in STAGES.items():
+            status(directory, stage + '-running')
+            command = [sys.executable, '-u', str(BENCH / 'paired.py'),
+                       '--longrun-id', directory.name, '--stage', stage]
+            for name, value in args.items():
+                if name == 'smoke':
+                    if value:
+                        command.append('--smoke')
+                else:
+                    command.extend(['--' + name, str(value)])
+            result = subprocess.run(command, cwd=BENCH.parent)
+            if result.returncode:
+                status(directory, stage + '-failed', returncode=result.returncode)
+                return result.returncode
+    except Exception as exc:
+        status(directory, 'failed', error=str(exc))
+        raise
+    status(directory, 'completed')
     return 0
 
+
 if __name__ == '__main__':
-    try:
-        raise SystemExit(main())
-    except Exception as exc:
-        status('failed', error=str(exc))
-        raise
+    raise SystemExit(main())

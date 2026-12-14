@@ -68,12 +68,27 @@ The computer must remain running; sleep or shutdown can interrupt the results.
 To stop an active test safely, run `powershell -ExecutionPolicy Bypass -File
 tools/stop_benchmark.ps1` from the project directory. It targets only the
 test bot; the runner then stops its isolated server and marks the run incomplete.
-When the accompanying local monitor is running, it writes a paired report to
-`dist/benchmark-report.json` after the paired suite completes, and a soak
-report to `dist/soak-report.json` only after the soak completes. Successful
-load checks produce `dist/load-10-report.json` and `dist/load-25-report.json`.
-A stopped or
-interrupted suite is recorded as incomplete rather than a successful result.
+Every longrun has its own `bench/suite-runs/<longrun-id>/status.json` and
+four stage directories. Read the supervisor PID and ID from the same
+`bench/longrun-status.json` snapshot. From the project directory run:
+
+```text
+python tools/monitor_longrun.py <supervisor-pid> bench/suite-runs/<longrun-id>/paired
+```
+
+Reports now live only under `dist/longrun/<longrun-id>/`. Do not use older
+top-level reports as evidence for a new run. The monitor writes
+`benchmark-report.json`, `load-10-report.json`, `load-25-report.json` and
+`soak-report.json` as each corresponding subprocess succeeds. Only a final
+report-directory `status.json` with `stage: completed` means **all four** were
+accepted. Missing or inconsistent evidence, a failed stage or an interrupted
+supervisor cannot be rescued by an older load or soak. A PID/ID mismatch
+refuses the monitor request rather than updating another run's status.
+
+Checks include the ordered schedule, stage settings, local results, candidate
+JAR hash and matching fixture manifests. They detect accidental mixing, not
+deliberate tampering. Historical standalone suites can still be analyzed
+with `analyze_pairs.py`; the monitor never guesses their longrun membership.
 
 ## Offline checks for long-run logs (Python 3.10+, Node 22+)
 
@@ -81,6 +96,8 @@ Run `python3 -m unittest discover -s bench -p 'test_*.py' -v` from the repositor
 root. This needs no server, test world, npm install or Windows APIs. The tests
 generate synthetic CSV/JSONL files, including CRLF, nanosecond boundaries above
 JavaScript's safe integer range, invalid data, interrupted runs and respawns.
+The longrun tests use fake child processes and temporary result files, including
+an older completed soak next to a current run with its soak missing.
 
 Both tick readers stream the log and sort only the selected numeric durations
 for exact nearest-rank percentiles. Memory still scales with the selected
